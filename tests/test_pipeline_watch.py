@@ -2,8 +2,9 @@
 """Tests for pipeline_watch.
 
 Covers the parts that cannot be observed by running against the live table:
-the stuck check (no run is currently stuck), the re-fire policy (needs time to
-pass), and drift detection (needs an unregistered name).
+the stuck check (no run is currently stuck), leftover unfinished 'running'
+rows behind a later success, the re-fire policy (needs time to pass), and
+drift detection (needs an unregistered name).
 
 Run:  python3 tests/test_pipeline_watch.py
 """
@@ -31,11 +32,13 @@ def check(label: str, ok: bool, detail: str = "") -> None:
 class FakeCursor:
     """Stands in for a DictCursor over pipeline_run_log."""
 
-    def __init__(self, rows: dict[str, dict], active: set[str]):
-        self._rows, self._active, self._result = rows, active, None
+    def __init__(self, rows: dict[str, dict], active: set[str], leftover: list[dict] | None = None):
+        self._rows, self._active, self._leftover, self._result = rows, active, leftover or [], None
 
     def execute(self, sql: str, params=None):
-        if "DISTINCT pipeline_name" in sql:
+        if "DISTINCT ON" in sql:
+            self._result = list(self._leftover)
+        elif "DISTINCT pipeline_name" in sql:
             self._result = [{"pipeline_name": n} for n in self._active]
         else:
             row = self._rows.get(params[0])
@@ -55,6 +58,15 @@ def row(started_min_ago: float, status: str, finished: bool = True, rows_affecte
         "finished_at": started + timedelta(seconds=5) if finished else None,
         "status": status, "rows_affected": rows_affected,
         "duration_seconds": 5, "err": "",
+    }
+
+
+def leftover(name: str, started_min_ago: float, row_id: int = 1):
+    started = NOW - timedelta(minutes=started_min_ago)
+    return {
+        "id": row_id, "pipeline_name": name, "started_at": started,
+        "finished_at": None, "status": "running", "rows_affected": None,
+        "duration_seconds": None, "err": "",
     }
 
 
@@ -98,6 +110,95 @@ def test_stuck():
     findings, _ = pw.evaluate(FakeCursor(rows, {name}), NOW)
     kinds = {f.kind for f in findings if f.pipeline == name}
     check("a young running job is not stuck", "STUCK" not in kinds, str(kinds))
+
+
+def test_leftover_stuck():
+    """Abandoned 'running' rows that are not the newest run. Read-only."""
+    print("leftover stuck — unfinished running rows behind a later success")
+    name = "calculators/calc-inventory"
+    rows = {name: row(10, "success")}
+    old = leftover(name, pw.DEFAULT_LEFTOVER_STUCK_MIN + 60, row_id=41)
+    findings, table = pw.evaluate(FakeCursor(rows, {name}, leftover=[old]), NOW)
+    stuck = [f for f in findings if f.pipeline == name and f.kind == "STUCK"]
+    check("leftover running row past 6h -> STUCK even if latest succeeded",
+          len(stuck) == 1, str([f.kind for f in findings if f.pipeline == name]))
+    check("one STUCK::{name} key so re-fire window applies",
+          stuck and stuck[0].key == f"STUCK::{name}")
+    check("finding cites the leftover row id",
+          stuck and "id=41" in stuck[0].text, stuck[0].text if stuck else "")
+    check("--explain table marks leftover as STUCK",
+          any(r["pipeline"] == name and "STUCK" in r["verdict"] for r in table))
+
+    young = leftover(name, 30, row_id=42)
+    findings, _ = pw.evaluate(FakeCursor(rows, {name}, leftover=[young]), NOW)
+    check("a leftover younger than 6h is not stuck",
+          not [f for f in findings if f.pipeline == name and f.kind == "STUCK"])
+
+    older = leftover(name, pw.DEFAULT_LEFTOVER_STUCK_MIN + 24 * 60, row_id=9)
+    newer = leftover(name, pw.DEFAULT_LEFTOVER_STUCK_MIN + 60, row_id=10)
+    findings, _ = pw.evaluate(FakeCursor(rows, {name}, leftover=[older, newer]), NOW)
+    stuck = [f for f in findings if f.pipeline == name and f.kind == "STUCK"]
+    check("two leftover rows still produce one STUCK finding", len(stuck) == 1)
+    check("newest leftover row is the one reported",
+          stuck and "id=10" in stuck[0].text, stuck[0].text if stuck else "")
+
+    retired_name = "pulse/cups-served"
+    findings, _ = pw.evaluate(
+        FakeCursor({}, {retired_name}, leftover=[leftover(retired_name, 10_000, row_id=7)]),
+        NOW,
+    )
+    check("RETIRED leftover running row does not STUCK-alert",
+          not [f for f in findings if f.pipeline == retired_name and f.kind == "STUCK"])
+
+    drift_name = "brand-new/thing"
+    findings, _ = pw.evaluate(
+        FakeCursor({}, {drift_name}, leftover=[leftover(drift_name, 10_000, row_id=8)]),
+        NOW,
+    )
+    check("unregistered leftover is DRIFT, not a paging STUCK",
+          not [f for f in findings if f.pipeline == drift_name and f.kind == "STUCK"])
+    check("unregistered leftover still surfaces as DRIFT",
+          any(f.kind == "DRIFT" and f.pipeline == drift_name for f in findings))
+
+    latest_stuck = {name: row(pw.PIPELINES[name].stuck_min + 30, "running", finished=False)}
+    findings, _ = pw.evaluate(
+        FakeCursor(latest_stuck, {name}, leftover=[leftover(name, 10_000, row_id=3)]),
+        NOW,
+    )
+    stuck = [f for f in findings if f.pipeline == name and f.kind == "STUCK"]
+    check("latest-run STUCK plus leftover still one finding", len(stuck) == 1)
+
+
+def test_registry_rel016():
+    print("REL-016 registry — retired jobs out, drifted writers in")
+    check("complaints/sync is RETIRED, not watched",
+          "complaints/sync" in pw.RETIRED and "complaints/sync" not in pw.PIPELINES)
+    check("shareeb/drink-badge-backfill is RETIRED (one-off)",
+          "shareeb/drink-badge-backfill" in pw.RETIRED
+          and "shareeb/drink-badge-backfill" not in pw.PIPELINES)
+
+    expected = {
+        "shareeb/birthday-sweep": 2160,
+        "shareeb/redemption-check": 2160,
+        "shareeb/referral-sweep": 2160,
+        "shareeb/sync-delivery-credits": 180,
+        "sync_cash_cycle": 180,
+        "sync_delivery_orders": 2160,
+        "sync_delivery_orders/recent": 180,
+        "sync_fleet_temperature": 180,
+        "sync_fleet_visits": 180,
+        "sync_gl_account_43000002": 360,
+        "sync_received": 2160,
+        "sync_store_audits": 180,
+    }
+    for name, window in expected.items():
+        check(f"{name} registered with window {window}",
+              name in pw.PIPELINES and pw.PIPELINES[name].window_min == window,
+              f"got {pw.PIPELINES.get(name)}")
+
+    findings, _ = pw.evaluate(FakeCursor({}, {"complaints/sync", "shareeb/drink-badge-backfill"}), NOW)
+    check("retired writers do not raise DRIFT",
+          not [f for f in findings if f.kind == "DRIFT"])
 
 
 def test_freshness_and_status():
@@ -180,7 +281,8 @@ def test_refire_never_suppresses_forever():
 
 def main() -> int:
     for t in (test_status_normalisation, test_namespace, test_zero_rows_never_alerts,
-              test_stuck, test_freshness_and_status, test_silent_and_drift,
+              test_stuck, test_leftover_stuck, test_freshness_and_status,
+              test_silent_and_drift, test_registry_rel016,
               test_refire_never_suppresses_forever):
         t()
         print()
