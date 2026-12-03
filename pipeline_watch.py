@@ -26,7 +26,8 @@ WHAT IT CHECKS
 --------------
   freshness  — the newest run for a pipeline is older than its window
   status     — the newest run ended in a failure state
-  stuck      — a run is still 'running' well past its stuck threshold
+  stuck      — a run is still 'running' well past its stuck threshold,
+               including leftover unfinished rows that are not the newest run
   silent     — a registered pipeline has no run recorded at all
   drift      — a name is writing rows but is not registered here
 
@@ -46,10 +47,8 @@ printed for context and never alerted on.
 The practical consequence, stated plainly because a monitor that flatters
 itself is worse than none: a job that runs on time, exits 0, and writes nothing
 will NOT be caught by this script. ``pipeline/finance_anomalies.py`` has been in
-exactly that state for 94 days and ``pipeline/sync_received.py`` for 43 days.
-Neither writes to pipeline_run_log at all, so both are invisible here twice
-over. Closing that needs a per-pipeline output assertion, which needs ``details``
-to be populated first. That is not this script.
+exactly that state. Closing that needs a per-pipeline output assertion, which
+needs ``details`` to be populated first. That is not this script.
 
 ALERT CADENCE
 -------------
@@ -100,6 +99,11 @@ MAX_QUIET_H = 24
 # A run still 'running' this long after it started is treated as stuck unless
 # the pipeline overrides it. 2h matches the rule system_audit.py used.
 DEFAULT_STUCK_MIN = 120
+
+# Leftover unfinished 'running' rows that are not the newest run. Default 6h so
+# a later success does not hide an abandoned row, without paging on a job that
+# is still legitimately in flight. This script never UPDATE pipeline_run_log.
+DEFAULT_LEFTOVER_STUCK_MIN = 360
 
 # StreamHandler is not optional: a cron script that logs only to a file goes
 # silent in the mail/redirect trail. The FileHandler is best-effort — a dry run
@@ -183,8 +187,8 @@ class Expect:
     note: str = ""
 
 
-# 31 watched pipelines. Windows set from declared cadence, cross-checked against
-# observed max gap over the 14 days to 2026-08-16 (shown as obs=).
+# Watched pipelines. Windows set from declared cadence, cross-checked against
+# observed max gap over the 14 days to 2026-08-16 (shown as obs=) where we had it.
 PIPELINES: dict[str, Expect] = {
     # ── odoo-pipeline ────────────────────────────────────────────────────────
     "odoo-pipeline/sync-pos":            Expect(180, note="2h chain + */15 narrow; obs max 90m"),
@@ -214,13 +218,20 @@ PIPELINES: dict[str, Expect] = {
     "sync_gl":                           Expect(2160, note="daily 03:45"),
     "scorecard_compute":                 Expect(2160, note="daily 04:15"),
     "cashier_user_activity_retention":   Expect(2160, note="daily 00:00"),
-    "complaints/sync":                   Expect(2160, note="daily 05:30"),
     "sync_deposit_image_times":          Expect(2160, note="daily 07:10"),
     "krom_calculate_individual":         Expect(2160, note="daily 05:35"),
     "krom_shop_score":                   Expect(2160, note="daily 05:45"),
     "krom_area_leader_score":            Expect(2160, note="daily 05:55"),
     "krom_schedule_compliance":          Expect(2160, note="daily 06:00"),
     "krom_punch_open_rate":              Expect(2160, note="daily 06:15"),
+    "sync_cash_cycle":                   Expect(180, note="*/15; cashier-dashboard deploy/cron/qahwablk-krom-cash-sync"),
+    "sync_delivery_orders":              Expect(2160, note="daily 03:20 UTC; qahwablk crontab pipeline/sync_delivery_orders.py"),
+    "sync_delivery_orders/recent":       Expect(180, note="*/15 --recent-hours 3; deploy/cron/qahwablk-delivery-sync-recent"),
+    "sync_fleet_temperature":            Expect(180, note="5,20,35,50; cashier-dashboard deploy/cron/qahwablk-fleet-ops"),
+    "sync_fleet_visits":                 Expect(180, note="*/15 + daily --full 01:40; deploy/cron/qahwablk-krom-fleet-sync"),
+    "sync_gl_account_43000002":          Expect(360, note="hourly :20; qahwablk crontab sync_gl --account 43000002"),
+    "sync_received":                     Expect(2160, note="daily 02:45 UTC; qahwablk crontab pipeline/sync_received.py"),
+    "sync_store_audits":                 Expect(180, note="20,50 * * * *; deploy/cron/qahwablk-krom-store-audit-sync"),
     # ── shareeb ──────────────────────────────────────────────────────────────
     # 180 not 120: there is a RECURRING ~123m quiet window every night around
     # 00:12-02:15 (5 of 7 nights in the week to 2026-08-16), which a 120m window
@@ -228,6 +239,10 @@ PIPELINES: dict[str, Expect] = {
     # 2026-08-13 22:12 -> 08-14 07:12.
     "shareeb/sync-visits":               Expect(180, note="*/3 flock; nightly ~123m quiet window; real 540m outage 2026-08-13"),
     "shareeb/offer-sweep":               Expect(2160, note="daily 00:20"),
+    "shareeb/birthday-sweep":            Expect(2160, note="daily 00:20 UTC; order-pickup deploy/cron/qahwablk-shareeb-birthday-sweep"),
+    "shareeb/redemption-check":          Expect(2160, note="daily 04:00 UTC; /etc/cron.d/qahwablk-shareeb-redemption-check"),
+    "shareeb/referral-sweep":            Expect(2160, note="nightly 00:00 UTC; qahwablk crontab shareeb_recompute --nightly"),
+    "shareeb/sync-delivery-credits":     Expect(180, note="3-59/10; order-pickup deploy/cron/qahwablk-shareeb-delivery-credits"),
 }
 
 # Names that appear in pipeline_run_log history but are NOT watched, with the
@@ -253,6 +268,12 @@ RETIRED: dict[str, str] = {
     "pulse/health-calculator":               "pulse sunset; last run 2026-08-10",
     "pulse/pos-attribution":                 "pulse sunset; last run 2026-08-10",
     "pulse/score-calculator":                "pulse sunset; last run 2026-08-10",
+    # Airtable complaints job. Crontab commented 2026-09-08; replaced by
+    # pipeline/sync_complaints_blktable.py. Last run ~85.8d ago as of 2026-12-03.
+    "complaints/sync":                       "retired Airtable job; replaced 2026-09-08 by sync_complaints_blktable.py",
+    # One-shot Shareeb drink-badge backfill. PIPELINE_NAME in
+    # shareeb_backfill_drink_badges.py; no cron / systemd timer.
+    "shareeb/drink-badge-backfill":          "one-off backfill; no schedule",
 }
 
 
@@ -311,6 +332,29 @@ def active_names(cur, days: int = 30) -> set[str]:
         (days,),
     )
     return {r["pipeline_name"] for r in cur.fetchall()}
+
+
+def leftover_running(cur) -> list[dict]:
+    """Newest unfinished 'running' row per pipeline. Read-only; never UPDATE."""
+    cur.execute(
+        """SELECT DISTINCT ON (pipeline_name)
+                  id, pipeline_name, started_at, finished_at, status,
+                  rows_affected, duration_seconds,
+                  LEFT(COALESCE(error_message, ''), 200) AS err
+           FROM pipeline_run_log
+           WHERE status = 'running'
+             AND finished_at IS NULL
+           ORDER BY pipeline_name, started_at DESC"""
+    )
+    return [dict(r) for r in cur.fetchall()]
+
+
+def leftover_stuck_min(name: str) -> int:
+    """Per-pipeline leftover limit; at least DEFAULT_LEFTOVER_STUCK_MIN (6h)."""
+    exp = PIPELINES.get(name)
+    if exp is None:
+        return DEFAULT_LEFTOVER_STUCK_MIN
+    return max(exp.stuck_min, DEFAULT_LEFTOVER_STUCK_MIN)
 
 
 # ── Checks ───────────────────────────────────────────────────────────────────
@@ -384,6 +428,40 @@ def evaluate(cur, now: datetime) -> tuple[list[Finding], list[dict]]:
             "rows": "null" if rows is None else str(rows),
             "window": humanise(exp.window_min),
         })
+
+    # leftover stuck — unfinished 'running' rows that are not the newest run.
+    # latest_run already covers the current open job; this catches abandoned
+    # rows left behind after a later success. One STUCK::{name} per pipeline,
+    # newest leftover row only. Never UPDATE pipeline_run_log.
+    stuck_reported = {f.pipeline for f in findings if f.kind == "STUCK"}
+    table_by_name = {r["pipeline"]: r for r in table}
+    newest_leftover: dict[str, dict] = {}
+    for run in leftover_running(cur):
+        prev = newest_leftover.get(run["pipeline_name"])
+        if prev is None or run["started_at"] > prev["started_at"]:
+            newest_leftover[run["pipeline_name"]] = run
+    for run in newest_leftover.values():
+        name = run["pipeline_name"]
+        if name in RETIRED or name not in PIPELINES or name in stuck_reported:
+            continue
+        limit = leftover_stuck_min(name)
+        age_min = (now - run["started_at"]).total_seconds() / 60.0
+        if age_min <= limit:
+            continue
+        rid = run.get("id")
+        id_bit = f"id={rid}; " if rid is not None else ""
+        findings.append(Finding(
+            key=f"STUCK::{name}", kind="STUCK", pipeline=name,
+            text=f"{name}: unfinished 'running' row started {humanise(age_min)} ago "
+                 f"is still open ({id_bit}leftover stuck threshold {humanise(limit)})",
+        ))
+        stuck_reported.add(name)
+        row = table_by_name.get(name)
+        if row is not None:
+            if row["verdict"] == "ok":
+                row["verdict"] = "STUCK"
+            elif "STUCK" not in row["verdict"]:
+                row["verdict"] = "STUCK+" + row["verdict"]
 
     # drift — writing rows but unregistered and not retired
     seen = active_names(cur)
@@ -484,8 +562,8 @@ NOT_CHECKED = (
     "  - rows_affected. Zero is the NORMAL state for 4 pipelines, so a flat\n"
     "    zero-rows rule would be wrong. Counts are shown, never alerted on.\n"
     "  - a job that runs on time, exits 0 and writes nothing WILL NOT be caught.\n"
-    "    finance_anomalies (94d) and sync_received (43d) are in that state now and\n"
-    "    write no run rows at all, so they are invisible here."
+    "    finance_anomalies is in that state now and writes no run rows at all,\n"
+    "    so it is invisible here."
 )
 
 
